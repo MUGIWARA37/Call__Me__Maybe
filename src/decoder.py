@@ -1,11 +1,11 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from collections import Counter
 import json
 from llm_sdk import Small_LLM_Model
 from .vocabulary import Vocabulary
 from .models import FunctionDefinition
 from .prompt_builder import PromptBuilder, Prompt
-from typing import Any, cast
+from typing import Any, Callable, Optional, cast
 import numpy as np
 import os
 import sys
@@ -22,6 +22,32 @@ class Decoder(BaseModel):
     vocabulary: Vocabulary
 
     model_config = {"arbitrary_types_allowed": True}
+
+    # Private callback – not part of the pydantic schema.
+    _on_token: Optional[Callable[[str], None]] = PrivateAttr(default=None)
+
+    def set_token_callback(
+        self, callback: Optional[Callable[[str], None]]
+    ) -> None:
+        """Register a callback invoked with each new token string.
+
+        Pass *None* to disable streaming.
+
+        Args:
+            callback: Callable that receives the decoded string of every
+                      token appended to the JSON output, including
+                      structural tokens (braces, keys, separators).
+        """
+        self._on_token = callback
+
+    def _emit(self, text: str) -> None:
+        """Forward *text* to the registered token callback, if any.
+
+        Args:
+            text: Decoded string to stream to the display.
+        """
+        if self._on_token is not None:
+            self._on_token(text)
 
     # ── Logit helpers ──────────────────────────────────────────────────────
 
@@ -92,9 +118,13 @@ class Decoder(BaseModel):
             input_ids.append(token_id)
             if token_id == sep_tokens[0]:
                 input_ids.extend(sep_tokens[1:])
+                self._emit(self.model.decode(sep_tokens))
                 return
+            self._emit(self.model.decode([token_id]))
 
-        input_ids.extend(sep_tokens)  # safety: force separator if 20 steps
+        # Safety: force separator if 20 steps exhausted.
+        self._emit(self.model.decode(sep_tokens))
+        input_ids.extend(sep_tokens)
 
     def _decode_number_param(
         self, input_ids: list[int], sep_tokens: list[int]
@@ -122,16 +152,22 @@ class Decoder(BaseModel):
                 if not seen_dot:
                     # Replace the separator with ".0" then re-append it.
                     input_ids.pop()
-                    input_ids.extend(
-                        self.model.encode(".0")[0].numpy().tolist()
-                    )
+                    dot_zero = self.model.encode(".0")[0].numpy().tolist()
+                    input_ids.extend(dot_zero)
                     input_ids.extend(sep_tokens)
+                    self._emit(".0" + self.model.decode(sep_tokens))
                 else:
                     input_ids.extend(sep_tokens[1:])
+                    self._emit(self.model.decode(sep_tokens))
                 return
+            self._emit(self.model.decode([token_id]))
 
+        # Safety: force separator if 20 steps exhausted.
         if not seen_dot:
-            input_ids.extend(self.model.encode(".0")[0].numpy().tolist())
+            dot_zero = self.model.encode(".0")[0].numpy().tolist()
+            input_ids.extend(dot_zero)
+            self._emit(".0")
+        self._emit(self.model.decode(sep_tokens))
         input_ids.extend(sep_tokens)
 
     def _decode_boolean_param(
@@ -147,8 +183,10 @@ class Decoder(BaseModel):
         token_id = logits.index(max(logits))
         input_ids.append(token_id)
         chosen = true_tokens if token_id == true_tokens[0] else false_tokens
+        value = "true" if token_id == true_tokens[0] else "false"
         input_ids.extend(chosen[1:])   # append the rest of 'true'/'false'
         input_ids.extend(sep_tokens)
+        self._emit(value + self.model.decode(sep_tokens))
 
     def _decode_string_value(
         self,
@@ -176,6 +214,7 @@ class Decoder(BaseModel):
 
         generated_tokens: list[int] = []
         collected: list[int] = []
+        self._emit('"')  # stream opening quote
 
         while len(generated_tokens) < 100:
             logits = self.model.get_logits_from_input_ids(input_ids)
@@ -190,17 +229,21 @@ class Decoder(BaseModel):
             if token_str.startswith('"'):
                 # Model chose a closing-quote token — end the string here.
                 input_ids.append(quote_id)
+                self._emit('"')  # stream closing quote
                 break
 
             input_ids.append(token_id)
             collected.append(token_id)
             generated_tokens.append(token_id)
+            self._emit(token_str)  # stream content token
 
             if self._has_repeating_pattern(generated_tokens):
                 input_ids.append(quote_id)
+                self._emit('"')  # stream closing quote
                 break
         else:
-            input_ids.append(quote_id)  # 100-token limit reached
+            input_ids.append(quote_id)   # 100-token limit reached
+            self._emit('"')              # stream closing quote
 
         raw = self.model.decode(collected)
         # JSON strings double-escape backslashes; json.loads fixes that.
@@ -230,6 +273,7 @@ class Decoder(BaseModel):
         input_ids = self.model.encode(
             built_prompt + "{\n"
         )[0].numpy().tolist()
+        self._emit("{\n")  # stream opening brace
 
         last_param = list(function.parameters.keys())[-1]
 
@@ -238,6 +282,7 @@ class Decoder(BaseModel):
                 f'"{param_name}": '
             )[0].numpy().tolist()
             input_ids.extend(key_tokens)
+            self._emit(f'"{param_name}": ')  # stream parameter key
 
             is_last = (param_name == last_param)
             sep_tokens = (
@@ -256,9 +301,11 @@ class Decoder(BaseModel):
                     input_ids, use_repetition_penalty=False
                 )
                 input_ids.extend(sep_tokens)
+                self._emit(self.model.decode(sep_tokens))  # stream separator
             elif param_spec.type == "null":
                 input_ids.extend(self.model.encode("null")[0].numpy().tolist())
                 input_ids.extend(sep_tokens)
+                self._emit("null" + self.model.decode(sep_tokens))
 
         full_text = self.model.decode(input_ids)
         generated = full_text[len(built_prompt):]

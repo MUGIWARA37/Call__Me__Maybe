@@ -14,6 +14,7 @@ try:
     from .decoder import Decoder
     from .pipeline import select_function
     from .jsonparser import JsonParser
+    from .animator import ChatDisplay
 except ImportError as e:
     print(f"Import error: {e}", file=sys.stderr)
     print(
@@ -56,24 +57,44 @@ def main() -> None:
     model_decoder = Small_LLM_Model("Qwen/Qwen2.5-Coder-0.5B")
     vocabulary = Vocabulary.from_model(model_decoder)
     decoder = Decoder(model=model_decoder, vocabulary=vocabulary)
+    display = ChatDisplay()
 
     # Run the pipeline on every prompt.
     results = []
-    print("Processing prompts...")
+    display.print_banner()
+    total = len(prompts)
     try:
-        for prompt in prompts:
-            function = select_function(
-                prompt.prompt, functions, model_selector
-            )
-            parameters = decoder.generate(prompt.prompt, function)
+        for i, prompt in enumerate(prompts, start=1):
+            display.show_separator(i, total)
+            display.show_user_bubble(prompt.prompt)
+
+            # ── Step 1: pick the right function (spinner) ─────────────────
+            display.start_spinner("Selecting function")
+            try:
+                function = select_function(
+                    prompt.prompt, functions, model_selector
+                )
+                display.stop_spinner(
+                    success=True, label=function.name
+                )
+            except Exception:
+                display.stop_spinner(success=False)
+                raise
+
+            # ── Step 2: decode parameters (token-by-token stream) ─────────
+            decoder.set_token_callback(display.on_token)
+            display.start_llm_bubble(function.name)
+            try:
+                parameters = decoder.generate(prompt.prompt, function)
+            finally:
+                display.finish_llm_bubble()
+                decoder.set_token_callback(None)
+
             results.append({
                 "prompt": prompt.prompt,
                 "name": function.name,
                 "parameters": parameters
             })
-            print(f"  User request   : {prompt.prompt}")
-            print(f"  Function choosed  : {function.name}")
-            print(f"  Parameters found: {parameters}\n")
     except KeyboardInterrupt:
         print(
             f"\nInterrupted — saving {len(results)} partial result(s)..."
