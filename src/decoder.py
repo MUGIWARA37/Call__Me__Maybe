@@ -204,10 +204,11 @@ class Decoder(BaseModel):
         input_ids.append(quote_id)  # force opening '"'
 
         # Allow any token that has no bare '"' inside it,
-        # plus tokens that START with '"' (used as the closing quote signal).
+        # Restrict vocabulary to prevent generating unescaped quotes inside
+        # strings. Also prevent generating invalid JSON escapes like \[ or \].
         allowed_ids = (
             {v for k, v in self.vocabulary.token_to_id.items()
-             if k and '"' not in k}
+             if k and '"' not in k and '\\[' not in k and '\\]' not in k}
             | {v for k, v in self.vocabulary.token_to_id.items()
                if k and k.startswith('"')}
         )
@@ -246,6 +247,9 @@ class Decoder(BaseModel):
             self._emit('"')              # stream closing quote
 
         raw = self.model.decode(collected)
+        # The LLM often escapes brackets in JSON strings (e.g. \[ and \]).
+        # Python's json.loads does not support these escape sequences.
+        raw = raw.replace("\\[", "[").replace("\\]", "]")
         # JSON strings double-escape backslashes; json.loads fixes that.
         try:
             return cast(str, json.loads(f'"{raw}"'))
@@ -269,7 +273,6 @@ class Decoder(BaseModel):
         built_prompt = builder.build_parameters(
             Prompt(prompt=prompt), function
         )
-
         input_ids = self.model.encode(
             built_prompt + "{\n"
         )[0].numpy().tolist()
